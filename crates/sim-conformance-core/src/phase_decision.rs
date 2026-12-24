@@ -169,9 +169,16 @@ pub fn decide_phase(
             .iter()
             .filter(|proof| proof.checker == check.checker && proof.scope == check.scope)
             .collect();
-        let Some(covering) = matching.iter().find(|proof| {
-            proof.subject == commission.candidate && proof.revision == commission.revision
-        }) else {
+        // Chronology is judged by the earliest fully-matching proof,
+        // not by slice order: a later duplicate offered first must not
+        // move the check in time.
+        let covering = matching
+            .iter()
+            .filter(|proof| {
+                proof.subject == commission.candidate && proof.revision == commission.revision
+            })
+            .min_by_key(|proof| proof.sequence);
+        let Some(covering) = covering else {
             gaps.push(mismatch_gap(check, &matching, commission));
             continue;
         };
@@ -448,6 +455,96 @@ mod tests {
                         later: "dispatch".to_owned(),
                     },
                 ],
+            })
+        );
+    }
+
+    #[test]
+    fn chronology_uses_the_earliest_fully_matching_proof_not_slice_order() {
+        // Freeze offered first at sequence 9, then again at 2; dispatch
+        // at 5. First-match chronology would open (9 >= 5); the
+        // earliest fully-matching freeze proof (2) closes.
+        let (spec, commission, mut proofs) = fixture();
+        proofs[0].sequence = 9;
+        proofs.insert(
+            1,
+            proof(
+                "freeze",
+                "scope/freeze",
+                "candidate/frozen-1",
+                "contract/rev-7",
+                2,
+            ),
+        );
+        proofs[4].sequence = 5; // dispatch (was index 3, shifted by insert)
+        assert_eq!(
+            decide_phase(&spec, &commission, &proofs),
+            Ok(PhaseDecision::Closed {
+                phase: "phase/alpha".to_owned()
+            })
+        );
+        // Conversely, an earliest dispatch proof at 1 must open the
+        // phase even though a later dispatch proof at 10 follows a
+        // freeze at 5: earliest freeze 5 >= earliest dispatch 1.
+        let (spec, commission, mut proofs) = fixture();
+        proofs[0].sequence = 5;
+        proofs[3].sequence = 10;
+        proofs.push(proof(
+            "dispatch",
+            "scope/dispatch",
+            "candidate/frozen-1",
+            "contract/rev-7",
+            1,
+        ));
+        assert_eq!(
+            decide_phase(&spec, &commission, &proofs),
+            Ok(PhaseDecision::Open {
+                phase: "phase/alpha".to_owned(),
+                gaps: vec![
+                    PhaseGap::Chronology {
+                        earlier: "freeze".to_owned(),
+                        later: "dispatch".to_owned(),
+                    },
+                    PhaseGap::Chronology {
+                        earlier: "review".to_owned(),
+                        later: "dispatch".to_owned(),
+                    },
+                ],
+            })
+        );
+    }
+
+    #[test]
+    fn a_checker_required_under_two_scopes_needs_a_proof_per_scope() {
+        let (mut spec, commission, mut proofs) = fixture();
+        spec.required.push(PhaseCheck {
+            checker: "oracle".to_owned(),
+            scope: scope("scope/oracle-extra"),
+        });
+        // Both oracle scopes covered: closes.
+        proofs.push(proof(
+            "oracle",
+            "scope/oracle-extra",
+            "candidate/frozen-1",
+            "contract/rev-7",
+            2,
+        ));
+        assert_eq!(
+            decide_phase(&spec, &commission, &proofs),
+            Ok(PhaseDecision::Closed {
+                phase: "phase/alpha".to_owned()
+            })
+        );
+        // Extra scope uncovered: only that tuple gaps.
+        proofs.pop();
+        assert_eq!(
+            decide_phase(&spec, &commission, &proofs),
+            Ok(PhaseDecision::Open {
+                phase: "phase/alpha".to_owned(),
+                gaps: vec![PhaseGap::MissingProof {
+                    checker: "oracle".to_owned(),
+                    scope: scope("scope/oracle-extra"),
+                }],
             })
         );
     }
