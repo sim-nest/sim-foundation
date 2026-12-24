@@ -19,6 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::{
     CheckScopeId, CheckedSubjectId, CheckerReceiptId, ConformanceError, PhaseCheck, PhaseGateSpec,
+    RevocationStatus,
 };
 
 /// One admitted owner result offered for one required phase check.
@@ -95,6 +96,64 @@ pub enum PhaseGap {
         /// Checker that must come later.
         later: String,
     },
+    /// The earliest fully-matching proof's receipt is revoked, so
+    /// the claim no longer applies even though a proof exists.
+    RevokedProof {
+        /// Checker declaration of the revoked proof.
+        checker: String,
+        /// Revoked receipt identity.
+        receipt: CheckerReceiptId,
+    },
+    /// The earliest fully-matching proof's revocation status is
+    /// unknown, so the claim's coverage cannot be affirmed.
+    UnknownRevocation {
+        /// Checker declaration of the proof.
+        checker: String,
+        /// Receipt whose revocation is unknown.
+        receipt: CheckerReceiptId,
+    },
+}
+
+/// Coverage of one required claim on the evidence cut.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClaimCoverage {
+    /// A fully-matching proof applies on the exact candidate and
+    /// revision, with current revocation when a revocation gate
+    /// is consulted.
+    Applies {
+        /// Receipt of the earliest fully-matching proof.
+        receipt: CheckerReceiptId,
+    },
+    /// The claim does not apply on this cut; the gap names why.
+    LostCoverage(PhaseGap),
+}
+
+/// Status of one required (checker, scope) tuple.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimStatus {
+    /// Required checker declaration.
+    pub checker: String,
+    /// Required exact scope.
+    pub scope: CheckScopeId,
+    /// Whether the claim applies on this evidence cut.
+    pub coverage: ClaimCoverage,
+}
+
+/// Per-claim status view over the same evidence cut as a
+/// [`decide_phase`] call, plus the decision that cut earns.
+///
+/// Pure over retained records: a cold read runs zero checks.
+/// With a revocation gate, a claim whose earliest fully-matching
+/// proof is revoked or unknown loses coverage, and the decision
+/// opens with the corresponding gap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhaseStatus {
+    /// Phase this view describes.
+    pub phase: String,
+    /// One status per required tuple, in specification order.
+    pub claims: Vec<ClaimStatus>,
+    /// Decision this evidence cut earns.
+    pub decision: PhaseDecision,
 }
 
 /// Closure decision for one phase against one commission.
@@ -134,6 +193,50 @@ pub fn decide_phase(
     commission: &PhaseCommission,
     proofs: &[VerifiedPhaseProof],
 ) -> Result<PhaseDecision, ConformanceError> {
+    Ok(evaluate(spec, commission, proofs, None)?.decision)
+}
+
+/// Status view over the same evidence cut as [`decide_phase`],
+/// with revocation consulted for each covering proof.
+///
+/// `revocation` is consulted only for the earliest fully-matching
+/// proof of each tuple; a revoked or unknown receipt loses that
+/// claim's coverage and opens the decision with the matching gap.
+/// The view is pure over retained records: reading it runs zero
+/// checks.
+pub fn phase_status<F>(
+    spec: &PhaseGateSpec,
+    commission: &PhaseCommission,
+    proofs: &[VerifiedPhaseProof],
+    mut revocation: F,
+) -> Result<PhaseStatus, ConformanceError>
+where
+    F: FnMut(&CheckerReceiptId) -> RevocationStatus,
+{
+    let evaluated = evaluate(
+        spec,
+        commission,
+        proofs,
+        Some(&mut revocation as &mut dyn FnMut(&CheckerReceiptId) -> RevocationStatus),
+    )?;
+    Ok(PhaseStatus {
+        phase: spec.phase.clone(),
+        claims: evaluated.claims,
+        decision: evaluated.decision,
+    })
+}
+
+struct Evaluated {
+    claims: Vec<ClaimStatus>,
+    decision: PhaseDecision,
+}
+
+fn evaluate(
+    spec: &PhaseGateSpec,
+    commission: &PhaseCommission,
+    proofs: &[VerifiedPhaseProof],
+    mut revocation: Option<&mut dyn FnMut(&CheckerReceiptId) -> RevocationStatus>,
+) -> Result<Evaluated, ConformanceError> {
     if commission.phase != spec.phase {
         return Err(ConformanceError::WrongProducingPhase);
     }
@@ -163,15 +266,17 @@ pub fn decide_phase(
     }
 
     let mut gaps: Vec<PhaseGap> = Vec::new();
+    let mut claims: Vec<ClaimStatus> = Vec::new();
     let mut earliest_covered: BTreeMap<&str, u64> = BTreeMap::new();
     for check in &spec.required {
         let matching: Vec<&VerifiedPhaseProof> = proofs
             .iter()
             .filter(|proof| proof.checker == check.checker && proof.scope == check.scope)
             .collect();
-        // Chronology is judged by the earliest fully-matching proof,
-        // not by slice order: a later duplicate offered first must not
-        // move the check in time.
+        // Chronology and revocation are judged by the earliest
+        // fully-matching proof, not by slice order: a later
+        // duplicate offered first must not move the check in time
+        // or mask a revoked anchor.
         let covering = matching
             .iter()
             .filter(|proof| {
@@ -179,13 +284,52 @@ pub fn decide_phase(
             })
             .min_by_key(|proof| proof.sequence);
         let Some(covering) = covering else {
-            gaps.push(mismatch_gap(check, &matching, commission));
+            let gap = mismatch_gap(check, &matching, commission);
+            gaps.push(gap.clone());
+            claims.push(ClaimStatus {
+                checker: check.checker.clone(),
+                scope: check.scope.clone(),
+                coverage: ClaimCoverage::LostCoverage(gap),
+            });
             continue;
         };
-        earliest_covered
-            .entry(check.checker.as_str())
-            .and_modify(|sequence| *sequence = (*sequence).min(covering.sequence))
-            .or_insert(covering.sequence);
+        let revoked = revocation
+            .as_deref_mut()
+            .map(|oracle| oracle(&covering.receipt));
+        let gap = match revoked {
+            Some(RevocationStatus::Current) | None => None,
+            Some(RevocationStatus::Revoked) => Some(PhaseGap::RevokedProof {
+                checker: check.checker.clone(),
+                receipt: covering.receipt.clone(),
+            }),
+            Some(RevocationStatus::Unknown) => Some(PhaseGap::UnknownRevocation {
+                checker: check.checker.clone(),
+                receipt: covering.receipt.clone(),
+            }),
+        };
+        match gap {
+            Some(gap) => {
+                gaps.push(gap.clone());
+                claims.push(ClaimStatus {
+                    checker: check.checker.clone(),
+                    scope: check.scope.clone(),
+                    coverage: ClaimCoverage::LostCoverage(gap),
+                });
+            }
+            None => {
+                claims.push(ClaimStatus {
+                    checker: check.checker.clone(),
+                    scope: check.scope.clone(),
+                    coverage: ClaimCoverage::Applies {
+                        receipt: covering.receipt.clone(),
+                    },
+                });
+                earliest_covered
+                    .entry(check.checker.as_str())
+                    .and_modify(|sequence| *sequence = (*sequence).min(covering.sequence))
+                    .or_insert(covering.sequence);
+            }
+        }
     }
     for (earlier, later) in &commission.ordered {
         // A chronology pair is judged only when both endpoints are
@@ -201,16 +345,17 @@ pub fn decide_phase(
             });
         }
     }
-    if gaps.is_empty() {
-        Ok(PhaseDecision::Closed {
+    let decision = if gaps.is_empty() {
+        PhaseDecision::Closed {
             phase: spec.phase.clone(),
-        })
+        }
     } else {
-        Ok(PhaseDecision::Open {
+        PhaseDecision::Open {
             phase: spec.phase.clone(),
             gaps,
-        })
-    }
+        }
+    };
+    Ok(Evaluated { claims, decision })
 }
 
 fn mismatch_gap(
@@ -242,366 +387,5 @@ fn mismatch_gap(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::{PhaseCheck, PhaseGateSpec};
-
-    fn scope(text: &str) -> CheckScopeId {
-        CheckScopeId::from_text(text).unwrap()
-    }
-
-    fn subject(text: &str) -> CheckedSubjectId {
-        CheckedSubjectId::from_text(text).unwrap()
-    }
-
-    fn receipt(text: &str) -> CheckerReceiptId {
-        CheckerReceiptId::from_text(text).unwrap()
-    }
-
-    fn proof(
-        checker: &str,
-        scope_text: &str,
-        subject_text: &str,
-        revision: &str,
-        sequence: u64,
-    ) -> VerifiedPhaseProof {
-        VerifiedPhaseProof {
-            checker: checker.to_owned(),
-            scope: scope(scope_text),
-            subject: subject(subject_text),
-            revision: revision.to_owned(),
-            receipt: receipt(&format!("receipt/{checker}/{sequence}")),
-            sequence,
-        }
-    }
-
-    fn fixture() -> (PhaseGateSpec, PhaseCommission, Vec<VerifiedPhaseProof>) {
-        let spec = PhaseGateSpec {
-            phase: "phase/alpha".to_owned(),
-            required: vec![
-                PhaseCheck {
-                    checker: "freeze".to_owned(),
-                    scope: scope("scope/freeze"),
-                },
-                PhaseCheck {
-                    checker: "oracle".to_owned(),
-                    scope: scope("scope/oracle"),
-                },
-                PhaseCheck {
-                    checker: "review".to_owned(),
-                    scope: scope("scope/review"),
-                },
-                PhaseCheck {
-                    checker: "dispatch".to_owned(),
-                    scope: scope("scope/dispatch"),
-                },
-            ],
-        };
-        let commission = PhaseCommission {
-            phase: "phase/alpha".to_owned(),
-            revision: "contract/rev-7".to_owned(),
-            candidate: subject("candidate/frozen-1"),
-            ordered: vec![
-                ("freeze".to_owned(), "dispatch".to_owned()),
-                ("review".to_owned(), "dispatch".to_owned()),
-            ],
-        };
-        let proofs = vec![
-            proof(
-                "freeze",
-                "scope/freeze",
-                "candidate/frozen-1",
-                "contract/rev-7",
-                1,
-            ),
-            proof(
-                "oracle",
-                "scope/oracle",
-                "candidate/frozen-1",
-                "contract/rev-7",
-                2,
-            ),
-            proof(
-                "review",
-                "scope/review",
-                "candidate/frozen-1",
-                "contract/rev-7",
-                3,
-            ),
-            proof(
-                "dispatch",
-                "scope/dispatch",
-                "candidate/frozen-1",
-                "contract/rev-7",
-                4,
-            ),
-        ];
-        (spec, commission, proofs)
-    }
-
-    #[test]
-    fn complete_correctly_ordered_fixture_closes_exactly_its_phase() {
-        let (spec, commission, proofs) = fixture();
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Closed {
-                phase: "phase/alpha".to_owned()
-            })
-        );
-    }
-
-    #[test]
-    fn dropping_one_owning_proof_opens_with_that_proof_named() {
-        let (spec, commission, mut proofs) = fixture();
-        proofs.remove(2); // review
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Open {
-                phase: "phase/alpha".to_owned(),
-                gaps: vec![PhaseGap::MissingProof {
-                    checker: "review".to_owned(),
-                    scope: scope("scope/review"),
-                }],
-            })
-        );
-    }
-
-    #[test]
-    fn many_receipts_for_one_claim_do_not_cover_a_missing_owning_proof() {
-        let (spec, commission, mut proofs) = fixture();
-        proofs.remove(3); // dispatch
-        for sequence in 10..76 {
-            proofs.push(proof(
-                "freeze",
-                "scope/freeze",
-                "candidate/frozen-1",
-                "contract/rev-7",
-                sequence,
-            ));
-        }
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Open {
-                phase: "phase/alpha".to_owned(),
-                gaps: vec![PhaseGap::MissingProof {
-                    checker: "dispatch".to_owned(),
-                    scope: scope("scope/dispatch"),
-                }],
-            })
-        );
-    }
-
-    #[test]
-    fn wrong_scope_does_not_cover_the_required_tuple() {
-        let (spec, commission, mut proofs) = fixture();
-        proofs[1].scope = scope("scope/other");
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Open {
-                phase: "phase/alpha".to_owned(),
-                gaps: vec![PhaseGap::MissingProof {
-                    checker: "oracle".to_owned(),
-                    scope: scope("scope/oracle"),
-                }],
-            })
-        );
-    }
-
-    #[test]
-    fn wrong_candidate_and_wrong_revision_name_their_own_gaps() {
-        let (spec, commission, mut proofs) = fixture();
-        proofs[1].subject = subject("candidate/other");
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Open {
-                phase: "phase/alpha".to_owned(),
-                gaps: vec![PhaseGap::WrongCandidate {
-                    checker: "oracle".to_owned(),
-                    expected: subject("candidate/frozen-1"),
-                    found: subject("candidate/other"),
-                }],
-            })
-        );
-        let (spec, commission, mut proofs) = fixture();
-        proofs[1].revision = "contract/rev-6".to_owned();
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Open {
-                phase: "phase/alpha".to_owned(),
-                gaps: vec![PhaseGap::WrongRevision {
-                    checker: "oracle".to_owned(),
-                    expected: "contract/rev-7".to_owned(),
-                    found: "contract/rev-6".to_owned(),
-                }],
-            })
-        );
-    }
-
-    #[test]
-    fn reversed_chronology_opens_with_the_chronology_failure_named() {
-        let (spec, commission, mut proofs) = fixture();
-        proofs[3].sequence = 0; // dispatch before freeze and review
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Open {
-                phase: "phase/alpha".to_owned(),
-                gaps: vec![
-                    PhaseGap::Chronology {
-                        earlier: "freeze".to_owned(),
-                        later: "dispatch".to_owned(),
-                    },
-                    PhaseGap::Chronology {
-                        earlier: "review".to_owned(),
-                        later: "dispatch".to_owned(),
-                    },
-                ],
-            })
-        );
-    }
-
-    #[test]
-    fn chronology_uses_the_earliest_fully_matching_proof_not_slice_order() {
-        // Freeze offered first at sequence 9, then again at 2; dispatch
-        // at 5. First-match chronology would open (9 >= 5); the
-        // earliest fully-matching freeze proof (2) closes.
-        let (spec, commission, mut proofs) = fixture();
-        proofs[0].sequence = 9;
-        proofs.insert(
-            1,
-            proof(
-                "freeze",
-                "scope/freeze",
-                "candidate/frozen-1",
-                "contract/rev-7",
-                2,
-            ),
-        );
-        proofs[4].sequence = 5; // dispatch (was index 3, shifted by insert)
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Closed {
-                phase: "phase/alpha".to_owned()
-            })
-        );
-        // Conversely, an earliest dispatch proof at 1 must open the
-        // phase even though a later dispatch proof at 10 follows a
-        // freeze at 5: earliest freeze 5 >= earliest dispatch 1.
-        let (spec, commission, mut proofs) = fixture();
-        proofs[0].sequence = 5;
-        proofs[3].sequence = 10;
-        proofs.push(proof(
-            "dispatch",
-            "scope/dispatch",
-            "candidate/frozen-1",
-            "contract/rev-7",
-            1,
-        ));
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Open {
-                phase: "phase/alpha".to_owned(),
-                gaps: vec![
-                    PhaseGap::Chronology {
-                        earlier: "freeze".to_owned(),
-                        later: "dispatch".to_owned(),
-                    },
-                    PhaseGap::Chronology {
-                        earlier: "review".to_owned(),
-                        later: "dispatch".to_owned(),
-                    },
-                ],
-            })
-        );
-    }
-
-    #[test]
-    fn a_checker_required_under_two_scopes_needs_a_proof_per_scope() {
-        let (mut spec, commission, mut proofs) = fixture();
-        spec.required.push(PhaseCheck {
-            checker: "oracle".to_owned(),
-            scope: scope("scope/oracle-extra"),
-        });
-        // Both oracle scopes covered: closes.
-        proofs.push(proof(
-            "oracle",
-            "scope/oracle-extra",
-            "candidate/frozen-1",
-            "contract/rev-7",
-            2,
-        ));
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Closed {
-                phase: "phase/alpha".to_owned()
-            })
-        );
-        // Extra scope uncovered: only that tuple gaps.
-        proofs.pop();
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Ok(PhaseDecision::Open {
-                phase: "phase/alpha".to_owned(),
-                gaps: vec![PhaseGap::MissingProof {
-                    checker: "oracle".to_owned(),
-                    scope: scope("scope/oracle-extra"),
-                }],
-            })
-        );
-    }
-
-    #[test]
-    fn independent_defects_are_all_reported_not_masked_by_the_first() {
-        let (spec, commission, mut proofs) = fixture();
-        proofs.remove(1); // oracle missing; remaining: freeze, review, dispatch
-        proofs[1].sequence = 3; // review after dispatch
-        proofs[2].sequence = 2; // dispatch
-        let decision = decide_phase(&spec, &commission, &proofs).unwrap();
-        let PhaseDecision::Open { gaps, .. } = decision else {
-            panic!("expected open decision");
-        };
-        assert!(gaps.contains(&PhaseGap::MissingProof {
-            checker: "oracle".to_owned(),
-            scope: scope("scope/oracle"),
-        }));
-        assert!(gaps.contains(&PhaseGap::Chronology {
-            earlier: "review".to_owned(),
-            later: "dispatch".to_owned(),
-        }));
-        assert_eq!(gaps.len(), 2);
-    }
-
-    #[test]
-    fn a_commission_for_another_phase_is_refused() {
-        let (spec, mut commission, proofs) = fixture();
-        commission.phase = "phase/beta".to_owned();
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Err(ConformanceError::WrongProducingPhase)
-        );
-    }
-
-    #[test]
-    fn malformed_gates_are_refused() {
-        let (spec, commission, proofs) = fixture();
-        let mut empty = spec.clone();
-        empty.required.clear();
-        assert!(matches!(
-            decide_phase(&empty, &commission, &proofs),
-            Err(ConformanceError::BoundExceeded(_))
-        ));
-        let mut duplicated = spec.clone();
-        duplicated.required.push(duplicated.required[0].clone());
-        assert!(matches!(
-            decide_phase(&duplicated, &commission, &proofs),
-            Err(ConformanceError::DuplicateField(_))
-        ));
-        let (spec, mut commission, proofs) = fixture();
-        commission
-            .ordered
-            .push(("ghost".to_owned(), "dispatch".to_owned()));
-        assert_eq!(
-            decide_phase(&spec, &commission, &proofs),
-            Err(ConformanceError::MissingSurface("ghost".to_owned()))
-        );
-    }
-}
+#[path = "phase_decision_tests.rs"]
+mod tests;
