@@ -523,3 +523,148 @@ fn the_earliest_fully_matching_proof_governs_revocation() {
         }
     );
 }
+
+fn claim_status<'a>(status: &'a PhaseStatus, checker: &str) -> &'a ClaimCoverage {
+    &status
+        .claims
+        .iter()
+        .find(|claim| claim.checker == checker)
+        .unwrap_or_else(|| panic!("missing claim {checker}"))
+        .coverage
+}
+
+fn applies(status: &PhaseStatus, checker: &str) -> bool {
+    matches!(claim_status(status, checker), ClaimCoverage::Applies { .. })
+}
+
+fn twenty_five() -> (PhaseGateSpec, PhaseCommission, Vec<VerifiedPhaseProof>) {
+    let required = (1..=25)
+        .map(|number| PhaseCheck {
+            checker: format!("claim-{number}"),
+            scope: scope(&format!("scope/claim-{number}")),
+        })
+        .collect();
+    let spec = PhaseGateSpec {
+        phase: "phase/closure".to_owned(),
+        required,
+    };
+    let commission = PhaseCommission {
+        phase: "phase/closure".to_owned(),
+        revision: "contract/rev-9".to_owned(),
+        candidate: subject("candidate/frozen-9"),
+        ordered: vec![
+            ("claim-1".to_owned(), "claim-25".to_owned()),
+            ("claim-2".to_owned(), "claim-25".to_owned()),
+        ],
+    };
+    let proofs = (1..=25)
+        .map(|number| {
+            proof(
+                &format!("claim-{number}"),
+                &format!("scope/claim-{number}"),
+                "candidate/frozen-9",
+                "contract/rev-9",
+                number as u64,
+            )
+        })
+        .collect();
+    (spec, commission, proofs)
+}
+
+fn evaluate_status(
+    spec: &PhaseGateSpec,
+    commission: &PhaseCommission,
+    proofs: &[VerifiedPhaseProof],
+) -> PhaseStatus {
+    phase_status(spec, commission, proofs, |_| RevocationStatus::Current).expect("status")
+}
+
+#[test]
+fn claim_25_sees_actual_support_records() {
+    // Healthy control: all 24 admissions retained and
+    // claim 25's own record present - the phase closes.
+    let (spec, commission, proofs) = twenty_five();
+    let status = evaluate_status(&spec, &commission, &proofs);
+    assert_eq!(
+        status.decision,
+        PhaseDecision::Closed {
+            phase: "phase/closure".to_owned()
+        }
+    );
+    assert!(applies(&status, "claim-25"));
+    // Zero support records: no claim applies.
+    let status = evaluate_status(&spec, &commission, &[]);
+    assert!(matches!(status.decision, PhaseDecision::Open { .. }));
+    assert!(
+        status
+            .claims
+            .iter()
+            .all(|claim| !matches!(claim.coverage, ClaimCoverage::Applies { .. }))
+    );
+    // One support record: only its claim applies.
+    let status = evaluate_status(&spec, &commission, &proofs[24..]);
+    assert!(applies(&status, "claim-25"));
+    assert!(!applies(&status, "claim-1"));
+    // Missing record: claim 2 drops out, the other
+    // 24 - including claim 25 - still apply.
+    let proofs: Vec<_> = proofs
+        .iter()
+        .filter(|proof| proof.checker != "claim-2")
+        .cloned()
+        .collect();
+    let status = evaluate_status(&spec, &commission, &proofs);
+    assert!(matches!(
+        claim_status(&status, "claim-2"),
+        ClaimCoverage::LostCoverage(PhaseGap::MissingProof { .. })
+    ));
+    assert!(applies(&status, "claim-25"));
+    assert_eq!(
+        status
+            .claims
+            .iter()
+            .filter(|claim| applies(&status, &claim.checker))
+            .count(),
+        24
+    );
+    // Support record changed only at claim 2: the
+    // revision change revokes that claim's coverage
+    // while the other 24 admissions are retained.
+    let (spec, commission, mut proofs) = twenty_five();
+    proofs[1].revision = "contract/rev-8".to_owned();
+    let status = evaluate_status(&spec, &commission, &proofs);
+    assert!(matches!(
+        claim_status(&status, "claim-2"),
+        ClaimCoverage::LostCoverage(PhaseGap::WrongRevision { .. })
+    ));
+    assert_eq!(
+        status
+            .claims
+            .iter()
+            .filter(|claim| applies(&status, &claim.checker))
+            .count(),
+        24
+    );
+    assert!(applies(&status, "claim-25"));
+    // Cycle: ordering claim 2 both before and after
+    // claim 25 cannot be satisfied by any sequence.
+    let (spec, mut commission, proofs) = twenty_five();
+    commission
+        .ordered
+        .push(("claim-25".to_owned(), "claim-2".to_owned()));
+    let status = evaluate_status(&spec, &commission, &proofs);
+    assert!(matches!(status.decision, PhaseDecision::Open { .. }));
+    assert!(
+        status
+            .claims
+            .iter()
+            .all(|claim| applies(&status, &claim.checker))
+    );
+    assert!(
+        status
+            .claims
+            .iter()
+            .filter(|claim| !matches!(claim.coverage, ClaimCoverage::Applies { .. }))
+            .count()
+            == 0
+    );
+}
